@@ -56,11 +56,18 @@ All of these must hold, or the event is ignored without a comment:
 - the person who applied the label has repository `write`, `maintain` or `admin` permission,
   or is the explicitly configured app bot (exact id, login and type `Bot`);
 - the issue filer separately meets the same test;
-- the label was applied once (no earlier or later `kid-request` label/unlabel), recently, by
-  the event's sender; the current title, body and filer equal the event snapshot;
+- the label was applied once (no earlier or later `kid-request` label/unlabel); an initial
+  event needs the recent label from its sender; the current title, body and filer equal
+  the event snapshot;
 - no `claude/kid-request-issue-<n>` branch or pull request exists yet;
 - the default branch head is still the commit the run started from;
 - the run is at most one hour old when admitted and again just before the model call.
+
+One retry may be requested on the same issue by the configured app bot after a verified
+prepublication failure. The app must have filed and labeled the original issue. Admission
+checks the exact approved issue body digest, the original failed run, and the one unedited
+app retry comment. Duplicate deliveries cannot each call the model. Both triggers share
+the weekly budget, validation gates, and owner review.
 
 After that, a fixed status comment is posted on any problem (request unusable, weekly limit,
 run too old, model failure, rejected proposal, build failure, failed recheck, stale before

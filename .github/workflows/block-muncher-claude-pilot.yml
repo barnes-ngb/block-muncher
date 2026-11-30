@@ -16,18 +16,19 @@
 # model step hold the request. GitHub concurrency serializes runs, which is what makes "count,
 # then reserve the next call" safe.
 #
-# No queue: concurrency keeps one running and one *pending* run. A newer label event replaces an
+# No queue: concurrency keeps one running and one *pending* run. A newer admitted trigger replaces an
 # older pending one, and that older run ends without any status. A held request (limit reached
 # or unverifiable, or the run waited too long) gets one fixed comment and is NOT queued. Relabeling
 # is refused by design (one labeled event per issue), so an owner must file a fresh issue after
-# the window resets, until a real queue/dispatch path replaces this stopgap.
+# the window resets. One app-authored retry can recover a verified prepublication failure.
 #
 # Estimated provider spend is a separate, softer number: calls-per-week x --max-budget-usd. The
 # CLI compares its own client-side price estimate (total_cost_usd) with that budget between turns;
 # one turn can overshoot it and the estimate is not provider billing. It is a guard rail, not a
 # hard dollar cap: check the provider console for the real number.
 #
-# Events and tokens: this runs on `issues: labeled`. A label applied by a workflow that uses
+# Events and tokens: the initial trigger is `issues: labeled`. The configured App may
+# also request one retry with an `issue_comment: created` event. A label applied by a workflow that uses
 # GITHUB_TOKEN does not start it (GitHub does not start runs from token-made events, except
 # workflow_dispatch and repository_dispatch), so only a person or a configured app/PAT label
 # starts it; that is intended. For the same reason the pull request this workflow opens does not
@@ -35,10 +36,23 @@
 # list runs and download artifacts with `gh run download`; uploads use the runner's own artifact
 # credential. Re-runs are refused in every job (run_attempt must be 1).
 name: Block Muncher Claude issue pilot
+run-name: >-
+  ${{
+    github.event_name == 'issues' && github.event.issue.title ||
+    (github.event.issue.pull_request == null &&
+     vars.BLOCK_MUNCHER_APP_BOT_LOGIN != '' && vars.BLOCK_MUNCHER_APP_BOT_ID != '' &&
+     github.actor == vars.BLOCK_MUNCHER_APP_BOT_LOGIN &&
+     format('{0}', github.actor_id) == vars.BLOCK_MUNCHER_APP_BOT_ID &&
+     startsWith(github.event.comment.body, 'Block Muncher retry v1 ')) &&
+    format('{0} retry {1}', github.event.issue.title, github.event.comment.id) ||
+    'Ignored Block Muncher comment'
+  }}
 
 on:
   issues:
     types: [labeled]
+  issue_comment:
+    types: [created]
 
 permissions: {}
 
@@ -47,7 +61,16 @@ defaults:
     shell: bash
 
 concurrency:
-  group: block-muncher-claude-pilot
+  group: >-
+    ${{
+      ((github.event_name == 'issues' && github.event.label.name == 'kid-request') ||
+       (github.event_name == 'issue_comment' && github.event.issue.pull_request == null &&
+        vars.BLOCK_MUNCHER_APP_BOT_LOGIN != '' && vars.BLOCK_MUNCHER_APP_BOT_ID != '' &&
+        github.actor == vars.BLOCK_MUNCHER_APP_BOT_LOGIN &&
+        format('{0}', github.actor_id) == vars.BLOCK_MUNCHER_APP_BOT_ID &&
+        startsWith(github.event.comment.body, 'Block Muncher retry v1 '))) &&
+      'block-muncher-claude-pilot' || format('block-muncher-ignored-{0}', github.run_id)
+    }}
   cancel-in-progress: false
 
 env:
@@ -65,8 +88,13 @@ jobs:
       github.event.repository.fork == false &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
       github.run_attempt == 1 &&
-      github.event.action == 'labeled' &&
-      github.event.label.name == 'kid-request' &&
+      ((github.event_name == 'issues' && github.event.action == 'labeled' &&
+        github.event.label.name == 'kid-request') ||
+       (github.event_name == 'issue_comment' && github.event.action == 'created' &&
+        vars.BLOCK_MUNCHER_APP_BOT_LOGIN != '' && vars.BLOCK_MUNCHER_APP_BOT_ID != '' &&
+        github.actor == vars.BLOCK_MUNCHER_APP_BOT_LOGIN &&
+        format('{0}', github.actor_id) == vars.BLOCK_MUNCHER_APP_BOT_ID &&
+        startsWith(github.event.comment.body, 'Block Muncher retry v1 '))) &&
       github.event.issue.state == 'open' &&
       github.event.issue.pull_request == null
     runs-on: ubuntu-latest
