@@ -32,12 +32,21 @@ import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 REPO = "barnes-ngb/block-muncher"
 OWNER = "barnes-ngb"
 REPO_ID = 1410745624
 LABEL = "kid-request"
 WORKFLOW_FILE = "block-muncher-claude-pilot.yml"
+RETRY_PREFIX = "Block Muncher retry v1 "
+RETRY_RE = re.compile(re.escape(RETRY_PREFIX) + r"([1-9][0-9]{0,15}) ([0-9a-f]{64})")
+RETRY_FAILURES = (
+    "The automatic helper did not return an answer. Nothing was changed.",
+    "The automatic proposal broke a repository rule and was discarded. Nothing was changed.",
+    "The proposed change did not build, so it was discarded. Nothing was changed.",
+    "The built proposal did not pass the independent check, so it was discarded. Nothing was changed.",
+)
 # Keep these step names stable: they are how earlier started model calls are counted.
 # Add any older exact model step name of this project here. A step whose name merely looks
 # like a model step but is not listed makes the count unverifiable, so the request is held.
@@ -253,6 +262,27 @@ def save(facts, name, value):
     path.write_text(json.dumps(value), encoding="utf-8")
 
 
+def retry_command(event):
+    """Return the run and exact approved body digest from a retry request."""
+    comment = event.get("comment", {})
+    match = RETRY_RE.fullmatch(comment.get("body") or "")
+    require(match is not None and type(comment.get("id")) is int and comment["id"] > 0)
+    return int(match[1]), match[2]
+
+
+def workflow_runs(event_name, since, actor=None):
+    query = f"event={event_name}&per_page=100&created=%3E%3D{since}"
+    if actor is not None:
+        query += "&actor=" + quote(actor, safe="")
+    pages = gh("--paginate", "--slurp", f"repos/{REPO}/actions/workflows/{WORKFLOW_FILE}/runs?{query}")
+    require(isinstance(pages, list) and bool(pages))
+    total = pages[0]["total_count"]
+    runs = [run for page in pages for run in page["workflow_runs"]]
+    require(type(total) is int and len(runs) == total < 1000 and
+            all(page["total_count"] == total for page in pages))
+    return runs
+
+
 def collect_identity(event, facts):
     number = event["issue"]["number"]
     require(type(number) is int and number > 0)
@@ -267,6 +297,14 @@ def collect_identity(event, facts):
     branch = f"{BRANCH_PREFIX}{number}"
     save(facts, "branch.json", gh(f"repos/{REPO}/git/matching-refs/heads/{branch}"))
     save(facts, "pulls.json", gh(f"repos/{REPO}/pulls?state=all&per_page=100&head={OWNER}:{branch}"))
+    if event["action"] == "created":
+        original_run, _digest = retry_command(event)
+        bot = bot_identity()
+        require(bot is not None and is_trusted(event["sender"], None, bot))
+        save(facts, "comments.json", gh("--paginate", "--slurp", f"repos/{REPO}/issues/{number}/comments?per_page=100"))
+        save(facts, "original-run.json", gh(f"repos/{REPO}/actions/runs/{original_run}"))
+        since = (parse_time(event["comment"]["created_at"]) - CLOCK_SLACK).strftime(TIME_FORMAT)
+        save(facts, "retry-runs.json", workflow_runs("issue_comment", since, bot[1]))
     for label, user in (("sender", event["sender"]), ("filer", issue["user"])):
         login = user.get("login")
         if user.get("type") == "User" and isinstance(login, str) and re.fullmatch(r"[A-Za-z0-9-]{1,39}", login):
@@ -280,8 +318,52 @@ def optional_json(facts, name):
     return read_json(path) if path.exists() else None
 
 
+def check_retry(event, current, facts, original_label, bot, now, max_age, default):
+    run_id, digest = retry_command(event)
+    comment = event["comment"]
+    require(bot is not None and is_trusted(event["sender"], None, bot) and
+            is_trusted(current["user"], None, bot) and is_trusted(original_label["actor"], None, bot))
+    require(is_trusted(comment["user"], None, bot) and comment["created_at"] == comment["updated_at"])
+    require(re.fullmatch(r"Kid request [a-f0-9]{8}", current["title"]) is not None)
+    require(sha256_bytes((current["body"] or "").replace("\r\n", "\n").encode("utf-8")) == digest)
+    created = parse_time(comment["created_at"])
+    require(-60 <= (now - created).total_seconds() <= max_age)
+
+    pages = read_json(facts / "comments.json")
+    require(isinstance(pages, list) and all(isinstance(page, list) for page in pages))
+    history = [row for page in pages for row in page]
+    commands = [row for row in history if is_trusted(row["user"], None, bot) and
+                (row.get("body") or "").startswith(RETRY_PREFIX)]
+    require(len(commands) == 1 and commands[0]["id"] == comment["id"] and
+            commands[0]["body"] == comment["body"] and
+            commands[0]["created_at"] == commands[0]["updated_at"] == comment["created_at"])
+
+    url = f" Run: https://github.com/{REPO}/actions/runs/{run_id}"
+    failures = [row for row in history if row["user"]["id"] == 41898282 and
+                row["user"]["login"] == "github-actions[bot]" and row["user"]["type"] == "Bot" and
+                row.get("body") in {message + url for message in RETRY_FAILURES} and
+                row["created_at"] == row["updated_at"] and parse_time(row["created_at"]) <= created]
+    require(len(failures) == 1)
+    original = read_json(facts / "original-run.json")
+    require(original["id"] == run_id and original["path"] == ".github/workflows/" + WORKFLOW_FILE and
+            original["event"] == "issues" and original["run_attempt"] == 1 and
+            original["head_branch"] == default and original["display_title"] == current["title"] and
+            original["status"] == "completed" and original["conclusion"] == "failure" and
+            is_trusted(original["actor"], None, bot))
+    require(parse_time(original_label["created_at"]) <= parse_time(original["created_at"]) <=
+            parse_time(failures[0]["created_at"]))
+
+    # Duplicated deliveries of this immutable comment share a run title and cannot
+    # each consume a model call. Validate again before publication.
+    title = f"{current['title']} retry {comment['id']}"
+    runs = [run for run in read_json(facts / "retry-runs.json") if run["display_title"] == title]
+    require(runs and all(is_trusted(run["actor"], None, bot) for run in runs))
+    first = min(runs, key=lambda run: (parse_time(run["created_at"]), run["id"]))
+    require(first["id"] == int(os.environ["GITHUB_RUN_ID"]))
+
+
 def check_identity(event, facts, now, max_age):
-    """Raise Refusal('ignored') unless this exact labeled event is still eligible."""
+    """Raise Refusal('ignored') unless this exact request event is still eligible."""
     facts = Path(facts)
     repo = read_json(facts / "repo.json")
     current = read_json(facts / "issue.json")
@@ -289,7 +371,8 @@ def check_identity(event, facts, now, max_age):
     default = repo["default_branch"]
 
     require_first_attempt()
-    require(event["action"] == "labeled" and event["label"]["name"] == LABEL)
+    retry = event["action"] == "created" and os.environ.get("GITHUB_EVENT_NAME") == "issue_comment"
+    require(retry or (event["action"] == "labeled" and event["label"]["name"] == LABEL))
     require(
         repo["full_name"] == REPO and repo["id"] == REPO_ID
         and repo["fork"] is False and repo["archived"] is False
@@ -314,20 +397,22 @@ def check_identity(event, facts, now, max_age):
     require(isinstance(pages, list) and all(isinstance(page, list) for page in pages))
     history = [entry for page in pages for entry in page]
     require(not any(entry.get("event") == "transferred" for entry in history))
-    # One original label event per issue: any earlier or later label/unlabel is a refusal.
+    # Preserve exactly one original label event, including during a retry.
     labels = [
         entry for entry in history
         if entry.get("event") in ("labeled", "unlabeled") and (entry.get("label") or {}).get("name") == LABEL
     ]
     require(len(labels) == 1 and labels[0]["event"] == "labeled")
-    actor = labels[0]["actor"]
-    require(actor["id"] == event["sender"]["id"] and actor["login"] == event["sender"]["login"])
-    age = (now - parse_time(labels[0]["created_at"])).total_seconds()
-    require(-60 <= age <= max_age)
-
     bot = bot_identity()
-    require(is_trusted(event["sender"], optional_json(facts, "sender-permission.json"), bot))
-    require(is_trusted(current["user"], optional_json(facts, "filer-permission.json"), bot))
+    if retry:
+        check_retry(event, current, facts, labels[0], bot, now, max_age, default)
+    else:
+        actor = labels[0]["actor"]
+        require(actor["id"] == event["sender"]["id"] and actor["login"] == event["sender"]["login"])
+        age = (now - parse_time(labels[0]["created_at"])).total_seconds()
+        require(-60 <= age <= max_age)
+        require(is_trusted(event["sender"], optional_json(facts, "sender-permission.json"), bot))
+        require(is_trusted(current["user"], optional_json(facts, "filer-permission.json"), bot))
 
     number = current["number"]
     branch = f"refs/heads/{BRANCH_PREFIX}{number}"
@@ -428,7 +513,8 @@ def collect_run(facts):
     current = int(os.environ["GITHUB_RUN_ID"])
     run = gh(f"repos/{REPO}/actions/runs/{current}")
     save(facts, "run.json", run)
-    require(run["id"] == current and run["run_attempt"] == 1 and run["event"] == "issues"
+    event = os.environ.get("GITHUB_EVENT_NAME", "issues")
+    require(event in ("issues", "issue_comment") and run["id"] == current and run["run_attempt"] == 1 and run["event"] == event
             and run["head_sha"] == os.environ.get("GITHUB_SHA"), "held-budget", HELD)
     return run["created_at"]
 
@@ -446,15 +532,18 @@ def collect_budget(facts, now):
     since = (now - timedelta(days=WINDOW_DAYS) - LOOKBACK_EXTRA).strftime(TIME_FORMAT)
     Path(facts).mkdir(parents=True, exist_ok=True)
     (Path(facts) / "since.txt").write_text(since + "\n", encoding="utf-8")
-    runs = gh("--paginate", "--slurp", f"repos/{REPO}/actions/workflows/{WORKFLOW_FILE}/runs?per_page=100&created=%3E%3D{since}")
-    save(facts, "runs.json", runs)
-    require(isinstance(runs, list) and runs and runs[0]["total_count"] <= MAX_RUNS, "held-budget", HELD)
+    runs = workflow_runs("issues", since)
+    # The run title keeps historical retries countable if the scoped App changes.
+    # Only the trusted trigger can get this title. Ordinary comments skip all jobs.
+    runs += [run for run in workflow_runs("issue_comment", since)
+             if re.fullmatch(r"Kid request [a-f0-9]{8} retry [1-9][0-9]*", run["display_title"])]
+    require(len(runs) <= MAX_RUNS, "held-budget", HELD)
+    save(facts, "runs.json", [{"workflow_runs": runs, "total_count": len(runs)}])
     current = int(os.environ["GITHUB_RUN_ID"])
-    for page in runs:
-        for run in page["workflow_runs"]:
-            if run["id"] != current and run.get("conclusion") != "skipped":
-                jobs = gh("--paginate", "--slurp", f"repos/{REPO}/actions/runs/{run['id']}/jobs?filter=all&per_page=100")
-                save(facts, f"jobs/{run['id']}.json", jobs)
+    for run in runs:
+        if run["id"] != current and run.get("conclusion") != "skipped":
+            jobs = gh("--paginate", "--slurp", f"repos/{REPO}/actions/runs/{run['id']}/jobs?filter=all&per_page=100")
+            save(facts, f"jobs/{run['id']}.json", jobs)
 
 
 def count_started_calls(facts, now):
