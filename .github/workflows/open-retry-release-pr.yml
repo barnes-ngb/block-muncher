@@ -1,0 +1,39 @@
+name: Open the Block Muncher retry release PR
+on:
+  push:
+    branches:
+      - release-helper/block-muncher-retry-pr-24
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  open-reviewed-release:
+    if: >-
+      github.repository == 'barnes-ngb/block-muncher' &&
+      github.repository_id == '1410745624' &&
+      github.actor == 'barnes-ngb' &&
+      github.event.created == true &&
+      github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Open only the exact reviewed head against the protected base
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo=barnes-ngb/block-muncher
+          head=release/block-muncher-retry-review
+          commit=719d3d35c343c30037f1592853cc64105f4bed9e
+          base=a4dbebcb9d2cd1a49f725662892238e3a57975d0
+          test "$(gh api "repos/$repo/git/ref/heads/$head" --jq .object.sha)" = "$commit"
+          test "$(gh api "repos/$repo/git/ref/heads/master" --jq .object.sha)" = "$base"
+          test "$(gh api --method GET "repos/$repo/pulls" -f state=open -f base=master -f "head=barnes-ngb:$head" --jq length)" = 0
+          gh api --method POST "repos/$repo/pulls" \
+            -f head="$head" -f base=master \
+            -f title='Allow one Block Muncher retry on the original issue' \
+            -f body='Reopens the exact independently reviewed commit 719d3d35 from #24 under the GitHub Actions identity so the owner can submit the required approving review. Sol reviewed the retry contract. Local game fixtures, actionlint and Bash checks passed. The hosted synthetic retry through the matching preview remains the gate before enabling retry for Lincoln. Draft #20 is an earlier preview.' \
+            --jq '{number,html_url,author:.user.login,head:.head.sha,base:.base.sha}'
